@@ -32,6 +32,17 @@ function appendEventLocked(payload) {''')
     return [marker ? marker[1] : event.id || `legacy-row-${index}`, event];
   })).values()];''')
     source = source.replace('daily_accesses: dailyCounts(periodPageViews),', 'daily_accesses: dailyCounts(periodPageViews),\n    daily_events: dailyCounts(periodRows),')
+    source = source.replace("version: 'amaro-analytics-v2-durable'", "version: 'amaro-analytics-v3-partitioned'")
+    source = source.replace('function appendEventLocked(payload) {\n  const sheet = ensureEventsSheet();', """function appendEventLocked(payload) {
+  const eventDate = new Date(payload.timestamp || payload.created_at || Date.now());
+  if (Number.isNaN(eventDate.getTime())) throw new Error('invalid_event_date');
+  const bucket = Utilities.formatDate(eventDate, 'America/Sao_Paulo', 'yyyy_MM');
+  const sheet = ensureEventsSheet(EVENTS_SHEET_NAME + '_' + bucket);""")
+    source = source.replace('function ensureEventsSheet() {', 'function ensureEventsSheet(sheetName = EVENTS_SHEET_NAME) {')
+    source = source.replace('getSheetByName(EVENTS_SHEET_NAME);', 'getSheetByName(sheetName);').replace('insertSheet(EVENTS_SHEET_NAME);', 'insertSheet(sheetName);')
+    source = source.replace('const rawRows = readObjects(sheet).map(normalizeStoredEvent);', r"""const partitions = SpreadsheetApp.getActiveSpreadsheet().getSheets().filter(s => /^qrstack_events_\d{4}_\d{2}$/.test(s.getName()));
+  const rawRows = [sheet, ...partitions].flatMap(readObjects).map(normalizeStoredEvent);""")
+    source = source.replace("sheet.getName() !== EVENTS_SHEET_NAME", "!sheet.getName().startsWith(EVENTS_SHEET_NAME) && sheet.getName() !== INSIGHTS_CACHE_SHEET_NAME")
     return source
 
 if __name__ == '__main__':
