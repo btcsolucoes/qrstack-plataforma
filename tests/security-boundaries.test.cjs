@@ -58,6 +58,36 @@ function fixture(t) {
   return { env, sqlite, kv, call };
 }
 
+test('dish observations are queued for D1 recovery when Sheets and D1 are unavailable', async t => {
+  const f=fixture(t); const queued=[];
+  f.kv.set('analytics:d1-write-blocked', JSON.stringify({reason:'quota'}));
+  f.env.ANALYTICS_RETRY_QUEUE.send=async body=>queued.push(body);
+  const original=global.fetch; global.fetch=async()=>{throw Error('Sheets unavailable');};
+  t.after(()=>{global.fetch=original;});
+  const result=await f.call('trackEvent',{id:'observation-1',slug:'amaro',event_type:'dish_observe',timestamp:'2026-11-10T12:30:00Z',duration_ms:5000},{method:'POST'});
+  assert.equal(result.status,202); assert.equal(result.data.storage,'cloudflare_queue');
+  assert.equal(result.data.sheets_saved,false); assert.equal(queued[0].event.id,'observation-1');
+  assert.equal(queued[0].event.timestamp,'2026-11-10T12:30:00.000Z');
+});
+
+test('no acknowledgement when neither reserve storage accepts an event', async t => {
+  const f=fixture(t); f.kv.set('analytics:d1-write-blocked', '{}');
+  f.env.ANALYTICS_RETRY_QUEUE.send=async()=>{throw Error('queue unavailable');};
+  const original=global.fetch;global.fetch=async()=>{throw Error('Sheets unavailable');};t.after(()=>{global.fetch=original;});
+  const result=await f.call('trackEvent',{id:'pending-1',slug:'amaro',event_type:'dish_touch'},{method:'POST'});
+  assert.equal(result.data.ok,false);assert.ok(result.status>=500);
+});
+
+test('forced dashboard refresh returns saved data without waiting for a stalled provider', async t => {
+  const f=fixture(t);f.kv.set('insights:v8-conversion-coverage:amaro:all:all',JSON.stringify({ok:true,generated_at:'2026-11-10T12:00:00Z',insights:{total_events:123}}));
+  f.kv.set('insights:d1-read-blocked','{}');
+  // Existing cooldown means no external work should start on repeated clicks.
+  f.kv.set('refresh-attempt:insights:v8-conversion-coverage:amaro:all:all','{}');
+  const result=await f.call('getInsights',{slug:'amaro',refresh:'1'},{headers:{'x-owner-session':'owner-session'}});
+  assert.equal(result.status,200);assert.equal(result.data.insights.total_events,123);
+  assert.equal(result.data.cache.status,'quota_stale');
+});
+
 test('published Amaro menu does not wait for or fetch Google Sheets', async t => {
   const f = fixture(t);
   f.sqlite.exec("UPDATE menu_days SET restaurant_id=(SELECT id FROM restaurants WHERE slug='amaro') WHERE id='beta-menu'");

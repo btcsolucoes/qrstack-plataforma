@@ -143,6 +143,12 @@ function saveMenuDay(payload) {
 }
 
 function trackEvent(payload) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return trackEventLocked(payload); } finally { lock.releaseLock(); }
+}
+
+function trackEventLocked(payload) {
   const restaurant = getRestaurantBySlug(payload.slug);
   const now = new Date().toISOString();
   const source = normalizeSource(payload.source || payload.origem || payload.utm_source || 'direct');
@@ -173,10 +179,24 @@ function trackEvent(payload) {
     screen: payload.screen || '',
     viewport: payload.viewport || '',
     timezone_offset: payload.timezone_offset || payload.timezoneOffset || '',
-    created_at: now,
+    created_at: validEventTimestamp(payload.timestamp || payload.created_at, now),
+    received_at: now,
   };
+  const sheet = getSheet(SHEETS.events);
+  const headers = getHeaders(sheet);
+  const idColumn = headers.indexOf('id') + 1;
+  if (idColumn && sheet.getLastRow() > 1) {
+    const existing = sheet.getRange(2, idColumn, sheet.getLastRow() - 1, 1)
+      .createTextFinder(String(event.id)).matchEntireCell(true).useRegularExpression(false).findNext();
+    if (existing) return { id: event.id, duplicate: true };
+  }
   appendObjects(SHEETS.events, [event]);
   return event;
+}
+
+function validEventTimestamp(value, fallback) {
+  const parsed = new Date(value || '');
+  return Number.isNaN(parsed.getTime()) ? fallback : parsed.toISOString();
 }
 
 function saveStoryAsset(payload) {
@@ -283,7 +303,8 @@ function getFormSchemaByRestaurant(restaurantId) {
 }
 
 function getInsights(restaurantId, filters = {}) {
-  const events = readObjects(SHEETS.events).filter((row) => row.restaurant_id === restaurantId).map(normalizeStoredEvent);
+  const rows = readObjects(SHEETS.events).filter((row) => row.restaurant_id === restaurantId).map(normalizeStoredEvent);
+  const events = [...new Map(rows.map((event, index) => [event.id || `legacy-row-${index}`, event])).values()];
   const realEvents = events.filter((event) => !isTestEvent(event));
   const now = new Date();
   const today = todayIso();
@@ -310,7 +331,7 @@ function getInsights(restaurantId, filters = {}) {
     period_events: periodEvents.length,
     period_accesses: periodPageViews.length,
     unique_sessions_period: uniqueCount(periodPageViews, 'session_id'),
-    accesses_today: realEvents.filter((event) => String(event.created_at).slice(0, 10) === today && event.event_type === 'page_view').length,
+    accesses_today: realEvents.filter((event) => eventDateOnly(event.created_at) === today && event.event_type === 'page_view').length,
     accesses_7_days: last7.filter((event) => event.event_type === 'page_view').length,
     source_counts: sourceCounts,
     event_type_counts: typeCounts,
@@ -329,6 +350,7 @@ function getInsights(restaurantId, filters = {}) {
     browser_counts: countBy(periodPageViews, 'browser'),
     os_counts: countBy(periodPageViews, 'os'),
     daily_accesses: dailyCounts(periodPageViews),
+    daily_events: dailyCounts(periodEvents),
     hour_counts: hourCounts(periodPageViews),
     recent_events: recentEvents(periodEvents, 12),
     period_start: filters.startDate || '',
@@ -356,7 +378,7 @@ function eventDateOnly(value) {
     return Utilities.formatDate(value, 'America/Sao_Paulo', 'yyyy-MM-dd');
   }
   const raw = String(value);
-  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
   const parsed = new Date(raw);
   if (Number.isNaN(parsed.getTime())) return '';
   return Utilities.formatDate(parsed, 'America/Sao_Paulo', 'yyyy-MM-dd');

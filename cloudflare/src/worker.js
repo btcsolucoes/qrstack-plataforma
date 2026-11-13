@@ -120,10 +120,10 @@ export default {
 
       if (action === "trackEvent") {
         const receivedPayload = request.method === "POST" ? payload : Object.fromEntries(url.searchParams);
-        const eventPayload = { ...receivedPayload, id: receivedPayload.id || crypto.randomUUID() };
+        const eventPayload = { ...receivedPayload, id: receivedPayload.id || crypto.randomUUID(), timestamp: normalizeTimestamp(receivedPayload.timestamp || receivedPayload.created_at) || new Date().toISOString() };
         const writeBlock = await readCacheJson(env, D1_WRITE_BLOCK_KEY);
         if (writeBlock) {
-          return storeFallbackEvent(env, eventPayload, request, writeBlock.reason || "d1_write_blocked");
+          return await storeFallbackEvent(env, eventPayload, request, writeBlock.reason || "d1_write_blocked");
         }
         try {
           const tracked = await trackEvent(env.DB, eventPayload, request);
@@ -134,7 +134,7 @@ export default {
         } catch (error) {
           if (!isD1CapacityError(error)) throw error;
           await markD1WriteBlocked(env, error);
-          return storeFallbackEvent(env, eventPayload, request, "d1_capacity");
+          return await storeFallbackEvent(env, eventPayload, request, "d1_capacity");
         }
       }
 
@@ -149,6 +149,14 @@ export default {
         };
         const snapshotKey = insightsSnapshotKey(filters);
         const analyticsStorage = await getAnalyticsStorageHealth(env);
+        if (forceRefresh) {
+          const saved = await readInsightsSnapshot(env, snapshotKey);
+          if (saved) {
+            ctx.waitUntil(refreshInsightsSnapshotThrottled(env, filters, snapshotKey).catch(() => {}));
+            return jsonp(url, { ...saved, analytics_storage: analyticsStorage,
+              cache: { status: analyticsStorage.read_block ? 'quota_stale' : 'refresh_requested', generated_at: saved.generated_at } }, 200, JSON_HEADERS);
+          }
+        }
         if (forceRefresh) {
           try {
             const refreshedSnapshot = await refreshInsightsSnapshot(env, filters, snapshotKey);
@@ -180,7 +188,7 @@ export default {
         if (snapshot) {
           const ageMs = Date.now() - Date.parse(snapshot.generated_at || snapshot.insights?.collected_at || 0);
           if (!Number.isFinite(ageMs) || ageMs > INSIGHTS_SNAPSHOT_MAX_AGE_MS) {
-            ctx.waitUntil(refreshInsightsSnapshot(env, filters, snapshotKey).catch((error) => {
+            ctx.waitUntil(refreshInsightsSnapshotThrottled(env, filters, snapshotKey).catch((error) => {
               console.warn("QrStack background insights refresh failed", {
                 key: snapshotKey,
                 error: error?.message || String(error),
@@ -405,7 +413,7 @@ async function getAnalyticsStorageHealth(env) {
     primary: "cloudflare_d1",
     fallback: "google_sheets",
     replay: env.ANALYTICS_RETRY_QUEUE ? "cloudflare_queue" : "manual",
-    automatic_replay_events: ["page_view", "instagram_webview_prompt"],
+    automatic_replay_events: ["page_view", "instagram_webview_prompt", "dish_view", "dish_touch", "dish_observe"],
     ingestion_status: writeBlock ? "fallback_active" : "d1_active",
     dashboard_status: readBlock ? "cached_snapshot" : "d1_rollups",
     read_block: readBlock,
@@ -438,8 +446,6 @@ async function markD1WriteBlocked(env, error) {
 
 async function enqueueFallbackReplay(env, eventPayload) {
   if (!env.ANALYTICS_RETRY_QUEUE) return false;
-  const eventType = normalizeEventType(eventPayload.event_type || eventPayload.tipo || "page_view");
-  if (!["page_view", "instagram_webview_prompt"].includes(eventType)) return false;
   try {
     await env.ANALYTICS_RETRY_QUEUE.send(
       { event: eventPayload, queued_at: new Date().toISOString() },
@@ -525,6 +531,7 @@ async function storeEventInSheets(env, payload, request) {
     headers: { "content-type": "text/plain;charset=UTF-8" },
     body: JSON.stringify(body),
     redirect: "follow",
+    signal: AbortSignal.timeout(20000),
   });
   const text = await response.text();
   let result;
@@ -601,6 +608,17 @@ async function readInsightsSnapshot(env, key) {
   }
 }
 
+async function refreshInsightsSnapshotThrottled(env, filters, key = insightsSnapshotKey(filters)) {
+  const throttleKey = `refresh-attempt:${key}`;
+  if (await readCacheJson(env, throttleKey)) return;
+  if (env.INSIGHTS_CACHE) await env.INSIGHTS_CACHE.put(throttleKey, JSON.stringify({ at: Date.now() }), { expirationTtl: 300 });
+  if (await readCacheJson(env, D1_READ_BLOCK_KEY)) {
+    if (normalizeSlug(filters.slug || 'amaro') === 'amaro') await refreshInsightsFromSheets(env, filters);
+    return;
+  }
+  return refreshInsightsSnapshot(env, filters, key);
+}
+
 async function refreshInsightsSnapshot(env, filters, key = insightsSnapshotKey(filters)) {
   if (env.INSIGHTS_CACHE && await env.INSIGHTS_CACHE.get(D1_READ_BLOCK_KEY)) {
     const error = new Error("D1 capacity is temporarily blocked (cached)");
@@ -672,9 +690,10 @@ async function refreshInsightsFromSheets(env, filters) {
     },
     generated_at: generatedAt,
     fallback_refreshed_at: new Date().toISOString(),
+    coverage: "reserve_only_pending_reconciliation",
   };
   if (env.INSIGHTS_CACHE) {
-    await env.INSIGHTS_CACHE.put(insightsSnapshotKey(filters), JSON.stringify(snapshot));
+    await env.INSIGHTS_CACHE.put(`reserve:${insightsSnapshotKey(filters)}`, JSON.stringify(snapshot));
   }
   return snapshot;
 }
@@ -848,7 +867,7 @@ async function runScheduledMaintenance(controller, env) {
         { slug: "amaro", startDate: daysAgoIso(29), endDate: today },
       );
     }
-    if (scheduledAt.getUTCHours() === 6 && scheduledAt.getUTCMinutes() < 10) {
+    if (scheduledAt.getUTCMinutes() < 10) {
       periods.push({ slug: "amaro", startDate: "", endDate: "" });
     }
     for (const filters of periods) {
@@ -1127,7 +1146,7 @@ async function writeAnalyticsRollupDate(db, aggregate, options = {}) {
 
   const dateConflict = replace
     ? "DO UPDATE SET status='ready', source_event_count=excluded.source_event_count, completed_at=excluded.completed_at"
-    : "DO NOTHING";
+    : "DO UPDATE SET source_event_count=source_event_count+excluded.source_event_count, completed_at=excluded.completed_at";
   await db.prepare(`
     INSERT INTO analytics_rollup_dates (restaurant_slug, metric_date, status, source_event_count, completed_at)
     VALUES (?, ?, 'ready', ?, ?)
@@ -1432,6 +1451,7 @@ async function getRollupInsights(env, filters) {
     source_detail_counts: Object.fromEntries((sourceDetailResult.results || []).map((row) => [row.dimension, Number(row.value || 0)])),
     event_type_counts: mapMetric(periodRows, "event_type"),
     daily_accesses: dailyAccesses,
+    daily_events: Object.fromEntries(periodRows.filter(row => row.metric === "events" && row.dimension === "total").map(row => [row.metric_date, Number(row.value)])),
     hour_counts: mapMetric(periodRows, "hour"),
     peak_hour: peakHourFromCounts(mapMetric(periodRows, "hour")),
     device_counts: mapMetric(periodRows, "device"),
@@ -1486,27 +1506,19 @@ async function queryVisitorStats(db, slug, startDate, endDate) {
 }
 
 async function getRollupVisitorStats(env, slug, periodStart, periodEnd, today) {
-  const period = await queryVisitorStats(env.DB, slug, periodStart, periodEnd);
-  const isAllTime = periodStart === ANALYTICS_ROLLUP_START_DATE && periodEnd === today;
-  let total = period;
-
-  if (!isAllTime) {
-    const hourBucket = new Date().toISOString().slice(0, 13);
-    const totalKey = [
-      "analytics-total-visitors",
-      ANALYTICS_TOTAL_STATS_CACHE_VERSION,
-      slug,
-      today,
-      hourBucket,
-    ].join(":");
-    total = await readCacheJson(env, totalKey);
-    if (!total) {
-      total = await queryVisitorStats(env.DB, slug, ANALYTICS_ROLLUP_START_DATE, today);
-      if (env.INSIGHTS_CACHE) {
-        await env.INSIGHTS_CACHE.put(totalKey, JSON.stringify(total), { expirationTtl: 2 * 60 * 60 });
-      }
+  const hourBucket = new Date().toISOString().slice(0, 13);
+  const cachedStats = async (start, end) => {
+    const key = `visitor-stats:v1:${slug}:${start}:${end}:${hourBucket}`;
+    let value = await readCacheJson(env, key);
+    if (!value) {
+      value = await queryVisitorStats(env.DB, slug, start, end);
+      if (env.INSIGHTS_CACHE) await env.INSIGHTS_CACHE.put(key, JSON.stringify(value), { expirationTtl: 7200 });
     }
-  }
+    return value;
+  };
+  const period = await cachedStats(periodStart, periodEnd);
+  const total = periodStart === ANALYTICS_ROLLUP_START_DATE && periodEnd === today
+    ? period : await cachedStats(ANALYTICS_ROLLUP_START_DATE, today);
 
   return {
     unique_visitors_period: period.unique_visitors,
