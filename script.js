@@ -2255,6 +2255,7 @@ function renderCatalogManager(restaurant) {
         <div class="actions field--full">
           <button type="submit">Salvar prato</button>
           <button type="reset" class="secondary">Limpar</button>
+          <button type="button" id="catalog-delete" class="secondary" hidden>${uiIcon("trash-2")}Excluir prato</button>
         </div>
       </form>
       </dialog>
@@ -2351,6 +2352,30 @@ function attachCatalogManagerHandlers(restaurant) {
   const newSectionField = document.getElementById("catalog-new-section-field");
   const search = document.getElementById("catalog-search");
   if (!form || !sectionSelect || !newSectionField) return;
+  const deleteButton = document.getElementById("catalog-delete");
+  deleteButton.addEventListener("click", async () => {
+    const item = getCatalogForRestaurant(restaurant).find(entry => entry.id === form.elements.catalogItemId.value);
+    if (!item || form.dataset.submitting === "true") return;
+    if (!window.confirm(`Excluir "${item.name}" do catálogo?\n\nO prato deixará de estar disponível para seleção. O histórico e os analytics serão preservados.`)) return;
+    form.dataset.submitting = "true";
+    const controls = [...form.querySelectorAll("button, input, select, textarea")];
+    controls.forEach(control => control.disabled = true);
+    try {
+      const data = await apiPost({ action: "saveCatalogItem", slug: restaurant.slug, token: clientToken(restaurant), id: item.id, delete_item: true });
+      if (!data.ok || !data.item || isCatalogItemActive(data.item)) throw new Error("catalog_delete_not_confirmed");
+      runtimeCatalogs.set(restaurant.id, getCatalogForRestaurant(restaurant).map(entry => entry.id === item.id ? normalizeCatalogItem(data.item, restaurant) : entry));
+      document.getElementById("catalog-dialog").close();
+      await renderClientPortal(restaurant.slug, routeVersion, { skipCatalogSync: true });
+      setWorkspaceClientView("catalog-manager");
+      toast(data.replay_queued ? "Prato retirado do catálogo. Sincronização com a base principal pendente." : "Prato excluído do catálogo. Histórico preservado.");
+    } catch (error) {
+      console.warn("QrStack catalog deletion unavailable:", error);
+      toast("Não foi possível confirmar a exclusão. Tente novamente.");
+    } finally {
+      delete form.dataset.submitting;
+      controls.forEach(control => control.disabled = false);
+    }
+  });
 
   const syncNewSectionField = () => {
     const isNew = sectionSelect.value === "__new__";
@@ -2365,6 +2390,7 @@ function attachCatalogManagerHandlers(restaurant) {
       const catalogItem = getCatalogForRestaurant(restaurant).find((item) => item.id === button.dataset.catalogId);
       if (!catalogItem) return;
       form.elements.catalogItemId.value = catalogItem.id;
+      deleteButton.hidden = false;
       form.elements.catalogName.value = catalogItem.name || "";
       form.elements.catalogPrice.value = catalogItem.price || "";
       form.elements.catalogDescription.value = catalogItem.description || "";
@@ -2394,6 +2420,7 @@ function attachCatalogManagerHandlers(restaurant) {
   });
 
   form.addEventListener("reset", () => {
+    deleteButton.hidden = true;
     window.setTimeout(() => {
       form.elements.catalogItemId.value = "";
       form.elements.catalogImageExisting.value = "";
