@@ -58,6 +58,23 @@ function fixture(t) {
   return { env, sqlite, kv, call };
 }
 
+test('catalog exclusion is tenant-scoped and preserves stored dish details and history', async t => {
+  const f = fixture(t);
+  const denied = await f.call('saveCatalogItem', {slug:'beta',id:'beta-item',delete_item:true}, {method:'POST',headers:{'x-client-token':'alpha-private-token'}});
+  assert.equal(denied.status,401);
+  const deleted = await f.call('saveCatalogItem', {slug:'beta',id:'beta-item',delete_item:true}, {method:'POST',headers:{'x-client-token':'beta-private-token'}});
+  assert.equal(deleted.status,200);
+  assert.equal(deleted.data.item.is_active,0);
+  const row=f.sqlite.prepare('SELECT * FROM catalog_items WHERE id=?').get('beta-item');
+  assert.equal(row.name,'Beta original');
+  assert.equal(row.is_active,0);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM menu_items').get().n,1);
+  const catalog=await f.call('getCatalog',{slug:'beta'});
+  assert.equal(catalog.data.items.find(item=>item.id==='beta-item').is_active,0);
+  const missing=await f.call('saveCatalogItem',{slug:'beta',id:'missing',delete_item:true},{method:'POST',headers:{'x-client-token':'beta-private-token'}});
+  assert.equal(missing.status,404);
+});
+
 test('dish observations are queued for D1 recovery when Sheets and D1 are unavailable', async t => {
   const f=fixture(t); const queued=[];
   f.kv.set('analytics:d1-write-blocked', JSON.stringify({reason:'quota'}));

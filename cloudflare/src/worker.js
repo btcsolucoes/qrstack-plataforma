@@ -1911,7 +1911,7 @@ async function getCatalog(db, slug) {
   const restaurant = await requireRestaurant(db, normalizeSlug(slug));
   const items = await db.prepare(`
     SELECT * FROM catalog_items
-    WHERE restaurant_id = ? AND is_active = 1
+    WHERE restaurant_id = ?
     ORDER BY section_id, sort_order, name
   `).bind(restaurant.id).all();
   const assets = await db.prepare(`
@@ -2060,6 +2060,13 @@ function optimisticCatalogItem(payload) {
 async function saveCatalogItemResilient(env, payload, request) {
   const slug = normalizeSlug(payload.slug || "amaro");
   const tenant = await authorizeTenant(env, request, slug, payload.token);
+  if (payload.delete_item === true) {
+    if (!payload.id) throw httpError("catalog_item_not_found", 404);
+    const catalog = await getCatalogResilient(env, slug);
+    const existing = catalog.items.find(item => item.id === payload.id);
+    if (!existing) throw httpError("catalog_item_not_found", 404);
+    payload = { ...existing, slug, id: existing.id, delete_item: true };
+  }
   const prepared = {
     ...payload,
     slug,
@@ -2073,7 +2080,7 @@ async function saveCatalogItemResilient(env, payload, request) {
     return { item, storage: "d1", replay_queued: false };
   } catch (error) {
     if (slug !== "amaro" || !isD1CapacityError(error)) throw error;
-    const item = optimisticCatalogItem(prepared);
+    const item = { ...optimisticCatalogItem(prepared), ...(prepared.delete_item === true ? { is_active: 0 } : {}) };
     const replayQueued = await enqueueDeferredMutation(env, "catalog_item", prepared);
     if (!replayQueued) throw new Error("catalog_mutation_queue_unavailable");
     await cacheCatalogItemMutation(env, slug, item);
@@ -2095,6 +2102,13 @@ async function saveCatalogItem(db, payload) {
       .bind(requestedId, restaurant.id).first()
     : null;
   if (requestedId && !existing && !payload.allow_create_with_id) throw httpError("catalog_item_not_found", 404);
+
+  if (payload.delete_item === true) {
+    if (!existing) throw httpError("catalog_item_not_found", 404);
+    await db.prepare("UPDATE catalog_items SET is_active = 0, updated_at = ? WHERE id = ? AND restaurant_id = ?")
+      .bind(new Date().toISOString(), existing.id, restaurant.id).run();
+    return { ...existing, is_active: 0 };
+  }
 
   const sectionTitle = boundedText(payload.section_title || payload.sectionTitle || existing?.section_title || payload.category || "Catálogo", 100);
   const sectionId = cleanIdentifier(

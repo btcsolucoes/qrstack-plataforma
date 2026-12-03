@@ -26,6 +26,12 @@ function runtime(overrides = {}) {
   return expression => vm.runInContext(expression, context);
 }
 
+test('catalog editor includes an initially hidden exclusion command for existing dishes', () => {
+  const html = runtime()('renderCatalogManager(state.restaurants[0])');
+  assert.match(html, /id="catalog-delete"[^>]*hidden/);
+  assert.match(html, /Excluir prato/);
+});
+
 test('central has persistent navigation and an explicit Stories workspace', () => {
   const html = runtime()('renderWorkspace({title: "Insights", active:"insights", content:""})');
   assert.match(html, /mobile-navigation/);
